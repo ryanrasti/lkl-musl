@@ -40,6 +40,17 @@ _Noreturn void longjmp (jmp_buf, int);
 
 #define setjmp setjmp
 
+#ifdef __wasm__
+/*
+ * LLVM lowers setjmp/longjmp calls to wasm exceptions; the other variants
+ * map onto them (the signal mask is not saved yet).
+ */
+#define sigsetjmp(buf, savemask) setjmp(buf)
+#define siglongjmp longjmp
+#define _setjmp setjmp
+#define _longjmp longjmp
+#endif
+
 #undef __setjmp_attr
 
 #ifdef __cplusplus

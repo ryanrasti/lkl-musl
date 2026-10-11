@@ -1,0 +1,14 @@
+/* single-threaded for now: the thread pointer is a plain global */
+extern uintptr_t __wasm_tp;
+
+static inline uintptr_t __get_tp()
+{
+	return __wasm_tp;
+}
+
+#define TLS_ABOVE_TP
+#define GAP_ABOVE_TP 0
+
+#define DTP_OFFSET 0
+
+#define MC_PC __gregs[0]
