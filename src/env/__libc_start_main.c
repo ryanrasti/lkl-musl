@@ -56,9 +56,21 @@ void __init_libc(char **envp, char *pn)
 	libc.secure = 1;
 }
 
+#ifdef __wasm__
+/*
+ * Constructors (C++ static initializers etc.) are in __wasm_call_ctors, not
+ * .init_array. Calling it here also stops wasm-ld from calling it on entry
+ * to _start_c, before __init_libc has set up the thread pointer.
+ */
+void __wasm_call_ctors(void);
+#endif
+
 static void libc_start_init(void)
 {
 	_init();
+#ifdef __wasm__
+	__wasm_call_ctors();
+#endif
 	uintptr_t a = (uintptr_t)&__init_array_start;
 	for (; a<(uintptr_t)&__init_array_end; a+=sizeof(void(*)()))
 		(*(void (**)(void))a)();
