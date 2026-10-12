@@ -57,12 +57,30 @@ void __init_libc(char **envp, char *pn)
 }
 
 #ifdef __wasm__
+#ifdef LKL_WASM_SHARED
+/*
+ * Constructors of the program and its libraries (libc.so's included): the
+ * host's loader queues each module's __wasm_call_ctors, libraries first;
+ * we run them here, in the process, so they can make syscalls.
+ */
+__attribute__((import_module("dyn"), import_name("next_ctor")))
+void (*__dyn_next_ctor(void))(void);
+
+static void __wasm_call_ctors(void)
+{
+	void (*ctor)(void);
+
+	while ((ctor = __dyn_next_ctor()))
+		ctor();
+}
+#else
 /*
  * Constructors (C++ static initializers etc.) are in __wasm_call_ctors, not
  * .init_array. Calling it here also stops wasm-ld from calling it on entry
  * to _start_c, before __init_libc has set up the thread pointer.
  */
 void __wasm_call_ctors(void);
+#endif
 #endif
 
 static void libc_start_init(void)
