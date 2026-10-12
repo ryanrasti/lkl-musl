@@ -177,6 +177,8 @@ struct shared_map {
 	off_t off;
 	int fd;			/* ours (a dup), for writing back */
 	unsigned char *snap;	/* the file's bytes as last read or written */
+	uintptr_t snap_base;	/* ...in this allocation (0: none yet) */
+	size_t snap_len;
 };
 static struct shared_map shared_maps[64];
 
@@ -184,6 +186,9 @@ static void shared_drop(struct shared_map *m)
 {
 	int fd = m->fd;
 
+	if (m->snap_base)
+		mm_free(m->snap_base, m->snap_len);
+	m->snap_base = 0;
 	/* free before the syscall, where other threads run */
 	m->len = 0;
 	__lkl_syscall(SYS_close, fd, 0, 0, 0, 0, 0);
@@ -283,6 +288,7 @@ static long wasm_mmap(long addr, long len, long prot, long flags, long fd,
 		m = &shared_maps[i];
 		/* claimed before the syscalls below, where other threads run */
 		m->len = 1;
+		m->snap_base = 0;
 		n = __lkl_syscall(SYS_fcntl, fd, F_DUPFD_CLOEXEC, 0, 0, 0, 0);
 		if (n < 0) {
 			m->len = 0;
@@ -303,7 +309,6 @@ static long wasm_mmap(long addr, long len, long prot, long flags, long fd,
 	if (m && n < 0)
 		shared_drop(m);
 	else if (m) {
-		/* (from the bump allocator, as the mapping: never freed yet) */
 		long snap = mm_alloc(len);
 
 		if (snap < 0) {
@@ -312,6 +317,8 @@ static long wasm_mmap(long addr, long len, long prot, long flags, long fd,
 		}
 		memcpy((void *)snap, (void *)p, len);
 		m->snap = (void *)snap;
+		m->snap_base = snap;
+		m->snap_len = len;
 		m->addr = p;
 		m->len = len;
 	}
@@ -332,8 +339,22 @@ static long wasm_mremap(long old, long old_len, long new_len, long flags)
 		/* a shared file mapping moves with its copy */
 		for (int i = 0; i < sizeof shared_maps / sizeof *shared_maps; i++)
 			if (shared_maps[i].len > 1 && shared_maps[i].addr == old) {
-				shared_maps[i].addr = p;
-				shared_maps[i].len = new_len;
+				struct shared_map *m = &shared_maps[i];
+				long snap = mm_alloc(new_len);
+
+				m->addr = p;
+				if (snap < 0)
+					continue;	/* (the growth isn't written back) */
+				/* the file's bytes past the old end, as natively mapped */
+				__lkl_syscall(SYS_pread64, m->fd, p + m->len, new_len - m->len,
+					      __SYSCALL_LL_E((long long)(m->off + m->len)), 0);
+				memcpy((void *)snap, m->snap, m->len);
+				memcpy((void *)(snap + m->len), (void *)(p + m->len), new_len - m->len);
+				mm_free(m->snap_base, m->snap_len);
+				m->snap = (void *)snap;
+				m->snap_base = snap;
+				m->snap_len = new_len;
+				m->len = new_len;
 			}
 		mm_free(old, old_len);
 	}
