@@ -26,10 +26,33 @@ void __wasm_set_sp(uintptr_t);
 extern uintptr_t __wasm_tp;
 
 /*
- * Threads (CLONE_VM) share the instance's one __stack_pointer, and our
- * thread pointer, and run while this one is in the kernel: get ours back
- * before returning to code that relies on them. (Signal handlers, which run
- * during the syscall, get them from the kernel.)
+ * thread-local storage (-pthread builds): each module's __tls_base, which
+ * the loader points at a thread's blocks (making them the first time)
+ */
+__attribute__((import_module("lkl"), import_name("tls_switch")))
+void __lkl_tls_switch(uintptr_t tp);
+/* ...and takes the blocks of a thread that is exiting, for later threads */
+__attribute__((import_module("lkl"), import_name("tls_exit")))
+void __lkl_tls_exit(uintptr_t tp);
+
+/* the thread whose thread-local storage is current */
+static uintptr_t tls_owner;
+
+/* code is about to run on the thread with thread pointer tp */
+hidden void __wasm_enter_thread(uintptr_t tp)
+{
+	__wasm_tp = tp;
+	if (tp != tls_owner) {
+		tls_owner = tp;
+		__lkl_tls_switch(tp);
+	}
+}
+
+/*
+ * Threads (CLONE_VM) share the instance's one __stack_pointer, our thread
+ * pointer and the modules' __tls_base, and run while this one is in the
+ * kernel: get ours back before returning to code that relies on them.
+ * (Signal handlers, which run during the syscall, get them from the kernel.)
  */
 static long __lkl_syscall_pc(uintptr_t pc, long n, long a, long b, long c,
 			     long d, long e, long f)
@@ -38,7 +61,7 @@ static long __lkl_syscall_pc(uintptr_t pc, long n, long a, long b, long c,
 	long ret = __lkl_syscall_regs(n, a, b, c, d, e, f, sp, tp, pc);
 
 	__wasm_set_sp(sp);
-	__wasm_tp = tp;
+	__wasm_enter_thread(tp);
 	return ret;
 }
 
@@ -65,14 +88,60 @@ hidden long __wasm_syscall_cp(long n, long a, long b, long c, long d, long e,
 #define WASM_PAGE 65536
 #define MMAP_ALIGN 4096
 
-/* bump allocator for mmap; munmapped ranges are not reused yet */
+/*
+ * mmap: munmapped ranges first (first fit; thread stacks, malloc's big
+ * chunks), on a list kept in the ranges themselves, else a bump allocator
+ * over memory.grow. Ranges aren't merged. Threads switch only at syscalls,
+ * so none runs in here meanwhile.
+ */
+struct free_range {
+	struct free_range *next;
+	size_t len;
+};
+static struct free_range *free_ranges;
 static uintptr_t mm_cur, mm_end;
+
+static uintptr_t mm_reuse(size_t len)
+{
+	struct free_range **p, *r;
+	uintptr_t a;
+
+	for (p = &free_ranges; (r = *p); p = &r->next) {
+		if (r->len < len)
+			continue;
+		if (r->len == len) {
+			*p = r->next;
+			a = (uintptr_t)r;
+		} else {
+			/* the top of it; the rest stays listed where it is */
+			r->len -= len;
+			a = (uintptr_t)r + r->len;
+		}
+		memset((void *)a, 0, len);	/* as fresh memory is */
+		return a;
+	}
+	return 0;
+}
+
+static void mm_free(uintptr_t addr, size_t len)
+{
+	struct free_range *r = (void *)addr;
+
+	len = (len + MMAP_ALIGN - 1) & -MMAP_ALIGN;
+	if (!len || addr % MMAP_ALIGN)
+		return;
+	r->len = len;
+	r->next = free_ranges;
+	free_ranges = r;
+}
 
 static long mm_alloc(size_t len)
 {
 	uintptr_t p;
 
 	len = (len + MMAP_ALIGN - 1) & -MMAP_ALIGN;
+	if ((p = mm_reuse(len)))
+		return p;
 	if (mm_end - mm_cur < len) {
 		size_t pages = (len + WASM_PAGE - 1) / WASM_PAGE;
 		size_t old = __builtin_wasm_memory_grow(0, pages);
@@ -185,7 +254,7 @@ static long wasm_mmap(long addr, long len, long prot, long flags, long fd,
 	if (p < 0 || (flags & MAP_ANONYMOUS)) {
 		if (m)
 			shared_drop(m);
-		return p;	/* fresh memory from memory.grow is zeroed */
+		return p;	/* zeroed */
 	}
 	/* a file mapping: a copy of the file's contents */
 	n = __lkl_syscall(SYS_pread64, fd, p, len,
@@ -208,8 +277,16 @@ static long wasm_mremap(long old, long old_len, long new_len, long flags)
 	if (!(flags & MREMAP_MAYMOVE))
 		return -ENOMEM;
 	p = mm_alloc(new_len);
-	if (p >= 0)
+	if (p >= 0) {
 		memcpy((void *)p, (void *)old, old_len);
+		/* a shared file mapping moves with its copy */
+		for (int i = 0; i < sizeof shared_maps / sizeof *shared_maps; i++)
+			if (shared_maps[i].len > 1 && shared_maps[i].addr == old) {
+				shared_maps[i].addr = p;
+				shared_maps[i].len = new_len;
+			}
+		mm_free(old, old_len);
+	}
 	return p;
 }
 
@@ -223,10 +300,17 @@ long __wasm_syscall(long n, long a, long b, long c, long d, long e, long f)
 	case SYS_mremap:
 		return wasm_mremap(a, b, c, d);
 	case SYS_munmap:
+		/* (written back before the range is reused) */
 		shared_sync(a, b, 1);
+		mm_free(a, b);
 		return 0;
 	case SYS_msync:
 		return shared_sync(a, b, 0);
+	case SYS_exit:
+		/* the thread's thread-local storage goes (another may get its tp) */
+		__lkl_tls_exit(__wasm_tp);
+		tls_owner = 0;
+		return __lkl_syscall(n, a, b, c, d, e, f);
 	case SYS_mprotect:
 	case SYS_madvise:
 		return 0;

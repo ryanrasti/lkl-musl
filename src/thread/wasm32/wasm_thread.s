@@ -4,7 +4,7 @@
 
 	.globaltype __stack_pointer, i32
 	.functype __wasm_clone_main (i32) -> ()
-	.functype __set_thread_area (i32) -> (i32)
+	.functype __wasm_enter_thread (i32) -> ()
 
 	# a CLONE_VM child's start: its start block (see clone.c) is at the top
 	# of its stack
@@ -28,8 +28,7 @@ __wasm_sigcall1:
 	local.get 2
 	global.set __stack_pointer
 	local.get 3
-	call __set_thread_area
-	drop
+	call __wasm_enter_thread
 	local.get 1
 	local.get 0
 	call_indirect __indirect_function_table, (i32) -> ()
@@ -44,8 +43,7 @@ __wasm_sigcall3:
 	local.get 4
 	global.set __stack_pointer
 	local.get 5
-	call __set_thread_area
-	drop
+	call __wasm_enter_thread
 	local.get 1
 	local.get 2
 	local.get 3
