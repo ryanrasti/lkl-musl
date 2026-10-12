@@ -6,8 +6,15 @@
  * then ends the syscall with -EINTR, which __syscall_cp_c turns into the
  * cancel.
  */
+#define _GNU_SOURCE
+#include <signal.h>
+#include <stddef.h>
 #include "pthread_impl.h"
 #include "syscall.h"
+
+/* where the host (host/lkl_host.c) puts these in a handler's ucontext */
+_Static_assert(offsetof(ucontext_t, uc_sigmask) == 20, "UCONTEXT_MASK");
+_Static_assert(offsetof(ucontext_t, uc_mcontext.MC_PC) == 160, "UCONTEXT_PC");
 
 hidden long __cancel(void);
 hidden long __wasm_syscall_cp(long, long, long, long, long, long, long);
