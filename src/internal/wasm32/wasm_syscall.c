@@ -29,6 +29,9 @@ extern uintptr_t __wasm_tp;
  */
 __attribute__((import_module("lkl"), import_name("tls_switch")))
 void __lkl_tls_switch(uintptr_t tp);
+/* ...and takes the blocks of a thread that is exiting, for later threads */
+__attribute__((import_module("lkl"), import_name("tls_exit")))
+void __lkl_tls_exit(uintptr_t tp);
 
 /* the thread whose thread-local storage is current */
 static uintptr_t tls_owner;
@@ -80,14 +83,60 @@ hidden long __wasm_syscall_cp(long n, long a, long b, long c, long d, long e,
 #define WASM_PAGE 65536
 #define MMAP_ALIGN 4096
 
-/* bump allocator for mmap; munmapped ranges are not reused yet */
+/*
+ * mmap: munmapped ranges first (first fit; thread stacks, malloc's big
+ * chunks), on a list kept in the ranges themselves, else a bump allocator
+ * over memory.grow. Ranges aren't merged. Threads switch only at syscalls,
+ * so none runs in here meanwhile.
+ */
+struct free_range {
+	struct free_range *next;
+	size_t len;
+};
+static struct free_range *free_ranges;
 static uintptr_t mm_cur, mm_end;
+
+static uintptr_t mm_reuse(size_t len)
+{
+	struct free_range **p, *r;
+	uintptr_t a;
+
+	for (p = &free_ranges; (r = *p); p = &r->next) {
+		if (r->len < len)
+			continue;
+		if (r->len == len) {
+			*p = r->next;
+			a = (uintptr_t)r;
+		} else {
+			/* the top of it; the rest stays listed where it is */
+			r->len -= len;
+			a = (uintptr_t)r + r->len;
+		}
+		memset((void *)a, 0, len);	/* as fresh memory is */
+		return a;
+	}
+	return 0;
+}
+
+static void mm_free(uintptr_t addr, size_t len)
+{
+	struct free_range *r = (void *)addr;
+
+	len = (len + MMAP_ALIGN - 1) & -MMAP_ALIGN;
+	if (!len || addr % MMAP_ALIGN)
+		return;
+	r->len = len;
+	r->next = free_ranges;
+	free_ranges = r;
+}
 
 static long mm_alloc(size_t len)
 {
 	uintptr_t p;
 
 	len = (len + MMAP_ALIGN - 1) & -MMAP_ALIGN;
+	if ((p = mm_reuse(len)))
+		return p;
 	if (mm_end - mm_cur < len) {
 		size_t pages = (len + WASM_PAGE - 1) / WASM_PAGE;
 		size_t old = __builtin_wasm_memory_grow(0, pages);
@@ -114,7 +163,7 @@ static long wasm_mmap(long addr, long len, long prot, long flags, long fd,
 		return -ENODEV;		/* no write-back to files */
 	p = mm_alloc(len);
 	if (p < 0 || (flags & MAP_ANONYMOUS))
-		return p;	/* fresh memory from memory.grow is zeroed */
+		return p;	/* zeroed */
 	/* private or read-only file mapping: a copy of the file's contents */
 	n = __lkl_syscall(SYS_pread64, fd, p, len,
 			  __SYSCALL_LL_E((long long)pgoff * 4096), 0);
@@ -130,8 +179,10 @@ static long wasm_mremap(long old, long old_len, long new_len, long flags)
 	if (!(flags & MREMAP_MAYMOVE))
 		return -ENOMEM;
 	p = mm_alloc(new_len);
-	if (p >= 0)
+	if (p >= 0) {
 		memcpy((void *)p, (void *)old, old_len);
+		mm_free(old, old_len);
+	}
 	return p;
 }
 
@@ -145,6 +196,13 @@ long __wasm_syscall(long n, long a, long b, long c, long d, long e, long f)
 	case SYS_mremap:
 		return wasm_mremap(a, b, c, d);
 	case SYS_munmap:
+		mm_free(a, b);
+		return 0;
+	case SYS_exit:
+		/* the thread's thread-local storage goes (another may get its tp) */
+		__lkl_tls_exit(__wasm_tp);
+		tls_owner = 0;
+		return __lkl_syscall(n, a, b, c, d, e, f);
 	case SYS_mprotect:
 	case SYS_madvise:
 		return 0;
