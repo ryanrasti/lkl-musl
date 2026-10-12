@@ -6,9 +6,11 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include "syscall.h"
 
 /*
@@ -54,6 +56,9 @@ extern hidden const char __cp_begin[1];
 hidden long __wasm_syscall_cp(long n, long a, long b, long c, long d, long e,
 			      long f)
 {
+	/* (ours, not the kernel's, though a cancellation point) */
+	if (n == SYS_msync)
+		return __wasm_syscall(n, a, b, c, d, e, f);
 	return __lkl_syscall_pc((uintptr_t)__cp_begin, n, a, b, c, d, e, f);
 }
 
@@ -83,21 +88,114 @@ static long mm_alloc(size_t len)
 	return p;
 }
 
+/*
+ * Writable shared file mappings: the kernel can't map the file's pages into
+ * our memory, so these are copies too, written back to the file (up to its
+ * size) by msync and munmap. Other processes, and the file's readers, see
+ * the writes only then; and two mappings of the same file don't see each
+ * other's.
+ */
+struct shared_map {
+	uintptr_t addr;
+	size_t len;		/* 0: a free slot; 1: being set up */
+	off_t off;
+	int fd;			/* ours (a dup), for writing back */
+};
+static struct shared_map shared_maps[64];
+
+static void shared_drop(struct shared_map *m)
+{
+	__lkl_syscall(SYS_close, m->fd, 0, 0, 0, 0, 0);
+	m->len = 0;
+}
+
+/* write [addr, addr+len) of mapping m back to its file */
+static long shared_write_back(struct shared_map *m, uintptr_t addr, size_t len)
+{
+	uintptr_t end = addr + len;
+	struct stat st;
+	off_t off;
+	long n;
+
+	if (addr < m->addr)
+		addr = m->addr;
+	if (end > m->addr + m->len)
+		end = m->addr + m->len;
+	off = m->off + (addr - m->addr);
+	/* as natively, nothing past the file's end reaches it */
+	if (fstat(m->fd, &st))
+		return -errno;
+	if (off >= st.st_size || addr >= end)
+		return 0;
+	len = end - addr;
+	if (len > st.st_size - off)
+		len = st.st_size - off;
+	n = __lkl_syscall(SYS_pwrite64, m->fd, addr, len,
+			  __SYSCALL_LL_E((long long)off), 0);
+	return n < 0 ? n : 0;
+}
+
+/* msync and munmap: write back the shared mappings in [addr, addr+len) */
+static long shared_sync(uintptr_t addr, size_t len, int unmap)
+{
+	long ret = 0, r;
+
+	for (int i = 0; i < sizeof shared_maps / sizeof *shared_maps; i++) {
+		struct shared_map *m = &shared_maps[i];
+
+		if (m->len <= 1 || m->addr + m->len <= addr || addr + len <= m->addr)
+			continue;
+		r = shared_write_back(m, addr, len);
+		if (r && !ret)
+			ret = r;
+		/* (a partial munmap leaves it all mapped) */
+		if (unmap && addr <= m->addr && m->addr + m->len <= addr + len)
+			shared_drop(m);
+	}
+	return ret;
+}
+
 static long wasm_mmap(long addr, long len, long prot, long flags, long fd,
 		      long pgoff)
 {
+	struct shared_map *m = 0;
 	long p, n;
+	int i;
 
 	if (flags & MAP_FIXED)
 		return -ENOMEM;
-	if (!(flags & MAP_ANONYMOUS) && (flags & MAP_SHARED) && (prot & PROT_WRITE))
-		return -ENODEV;		/* no write-back to files */
+	if (!(flags & MAP_ANONYMOUS) && (flags & MAP_SHARED) && (prot & PROT_WRITE)) {
+		for (i = 0; i < sizeof shared_maps / sizeof *shared_maps; i++)
+			if (!shared_maps[i].len)
+				break;
+		if (i == sizeof shared_maps / sizeof *shared_maps)
+			return -ENOMEM;
+		m = &shared_maps[i];
+		/* claimed before the syscalls below, where other threads run */
+		m->len = 1;
+		n = __lkl_syscall(SYS_fcntl, fd, F_DUPFD_CLOEXEC, 0, 0, 0, 0);
+		if (n < 0) {
+			m->len = 0;
+			return n;
+		}
+		m->fd = n;
+		m->off = (off_t)pgoff * 4096;
+	}
 	p = mm_alloc(len);
-	if (p < 0 || (flags & MAP_ANONYMOUS))
+	if (p < 0 || (flags & MAP_ANONYMOUS)) {
+		if (m)
+			shared_drop(m);
 		return p;	/* fresh memory from memory.grow is zeroed */
-	/* private or read-only file mapping: a copy of the file's contents */
+	}
+	/* a file mapping: a copy of the file's contents */
 	n = __lkl_syscall(SYS_pread64, fd, p, len,
 			  __SYSCALL_LL_E((long long)pgoff * 4096), 0);
+	if (m && n < 0)
+		shared_drop(m);
+	else if (m) {
+		m->addr = p;
+		m->len = len;
+	}
 	return n < 0 ? n : p;
 }
 
@@ -125,6 +223,10 @@ long __wasm_syscall(long n, long a, long b, long c, long d, long e, long f)
 	case SYS_mremap:
 		return wasm_mremap(a, b, c, d);
 	case SYS_munmap:
+		shared_sync(a, b, 1);
+		return 0;
+	case SYS_msync:
+		return shared_sync(a, b, 0);
 	case SYS_mprotect:
 	case SYS_madvise:
 		return 0;
