@@ -15,6 +15,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "dynlink.h"
+#include "lock.h"
+#include "pthread_impl.h"
 
 #ifdef LKL_WASM_SHARED
 __attribute__((import_module("dyn"), import_name("load")))
@@ -29,6 +31,34 @@ __attribute__((import_module("dyn"), import_name("next_ctor")))
 void (*__dyn_next_ctor(void))(void);
 
 #define MAX_DEPTH 16
+
+/*
+ * One dlopen at a time, as ld.so's lock: threads switch at the syscalls it
+ * makes, and two loading one library would both find it not loaded yet.
+ * Reentrant, for constructors that dlopen.
+ */
+static volatile int lock[1];
+static pthread_t owner;
+static int held;
+
+static void dl_lock(void)
+{
+	pthread_t self = __pthread_self();
+
+	if (owner != self) {
+		LOCK(lock);
+		owner = self;
+	}
+	held++;
+}
+
+static void dl_unlock(void)
+{
+	if (--held)
+		return;
+	owner = 0;
+	UNLOCK(lock);
+}
 
 static int load_name(const char *name, const void *req, size_t reqlen, int depth);
 
@@ -98,7 +128,8 @@ out:
  */
 static int load_name(const char *name, const void *req, size_t reqlen, int depth)
 {
-	char dir[PATH_MAX], path[PATH_MAX];
+	/* (on the heap: a thread's stack is small, and this recurses) */
+	char *dir, *path;
 	int handle = __dyn_find(name);
 
 	if (handle)
@@ -107,17 +138,27 @@ static int load_name(const char *name, const void *req, size_t reqlen, int depth
 		__dl_seterr("Error loading shared library %s: too many levels", name);
 		return 0;
 	}
-	for (int i = 0; __dyn_runpath(req, reqlen, i, dir, sizeof dir) >= 0; i++)
-		if (snprintf(path, sizeof path, "%s/%s", dir, name) < sizeof path &&
-		    access(path, F_OK) == 0)
-			return load_path(path, name, depth);
-	for (int i = 0; i < 2; i++) {
-		snprintf(path, sizeof path, "%s/%s", i ? "/usr/lib" : "/lib", name);
-		if (access(path, F_OK) == 0)
-			return load_path(path, name, depth);
+	if (!(dir = malloc(2 * PATH_MAX))) {
+		__dl_seterr("Error loading shared library %s: out of memory", name);
+		return 0;
 	}
+	path = dir + PATH_MAX;
+	for (int i = 0; __dyn_runpath(req, reqlen, i, dir, PATH_MAX) >= 0; i++)
+		if (snprintf(path, PATH_MAX, "%s/%s", dir, name) < PATH_MAX &&
+		    access(path, F_OK) == 0)
+			goto found;
+	for (int i = 0; i < 2; i++) {
+		snprintf(path, PATH_MAX, "%s/%s", i ? "/usr/lib" : "/lib", name);
+		if (access(path, F_OK) == 0)
+			goto found;
+	}
+	free(dir);
 	__dl_seterr("Error loading shared library %s: not found", name);
 	return 0;
+found:
+	handle = load_path(path, name, depth);
+	free(dir);
+	return handle;
 }
 
 void *dlopen(const char *file, int mode)
@@ -129,6 +170,7 @@ void *dlopen(const char *file, int mode)
 		__dl_seterr("dlopen: no handle for the program itself");
 		return 0;
 	}
+	dl_lock();
 	if (strchr(file, '/')) {
 		handle = __dyn_find(base(file));
 		if (!handle)
@@ -136,6 +178,7 @@ void *dlopen(const char *file, int mode)
 	} else {
 		handle = load_name(file, 0, 0, 0);
 	}
+	dl_unlock();
 	return handle ? (void *)(long)handle : 0;
 }
 #else
