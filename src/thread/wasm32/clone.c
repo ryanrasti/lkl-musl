@@ -37,9 +37,20 @@ int __clone(int (*func)(void *), void *stack, int flags, void *arg, ...)
 	}
 	va_end(ap);
 
-	/* the generic order (LKL has no CLONE_BACKWARDS*): tls last */
-	if (!(flags & CLONE_VM))
-		return __syscall(SYS_clone, flags, stack, ptid, ctid, tls);
+	/*
+	 * the generic order (LKL has no CLONE_BACKWARDS*): tls last. Without
+	 * CLONE_VM the child is a copy, on a copy of our stack (not the one
+	 * given): there, clone returns 0, and the child runs func, as natively.
+	 */
+	if (!(flags & CLONE_VM)) {
+		long ret = __syscall(SYS_clone, flags, stack, ptid, ctid, tls);
+
+		if (ret)
+			return ret;
+		ret = func(arg);
+		for (;;)
+			__syscall(SYS_exit, ret);
+	}
 	s = (void *)(((uintptr_t)stack - sizeof *s) & -16);
 	s->func = func;
 	s->arg = arg;
