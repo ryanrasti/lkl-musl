@@ -1,4 +1,7 @@
-/* single-threaded for now: the thread pointer is a plain global */
+/*
+ * the thread pointer: a plain global, which the syscall stub saves and
+ * restores around syscalls, where threads switch (wasm_syscall.c)
+ */
 extern uintptr_t __wasm_tp;
 
 static inline uintptr_t __get_tp()

@@ -1,12 +1,16 @@
 /*
- * Cancellable syscalls. There are no asynchronous signals into wasm code, so
- * cancellation is only acted on here, before the syscall starts.
+ * Cancellable syscalls. Signals reach wasm code only around syscalls, so a
+ * cancel is acted on before the syscall starts, or, when it comes during the
+ * syscall, by cancel_handler (pthread_cancel.c) moving the "program counter"
+ * the kernel was given (see __wasm_syscall_cp) to __cp_cancel: the kernel
+ * then ends the syscall with -EINTR, which __syscall_cp_c turns into the
+ * cancel.
  */
 #include "pthread_impl.h"
 #include "syscall.h"
 
-hidden const char __cp_begin[1], __cp_end[1], __cp_cancel[1];
 hidden long __cancel(void);
+hidden long __wasm_syscall_cp(long, long, long, long, long, long, long);
 
 hidden long __syscall_cp_asm(volatile int *cancel, syscall_arg_t nr,
 			     syscall_arg_t u, syscall_arg_t v, syscall_arg_t w,
@@ -14,5 +18,5 @@ hidden long __syscall_cp_asm(volatile int *cancel, syscall_arg_t nr,
 {
 	if (*cancel)
 		return __cancel();
-	return __syscall(nr, u, v, w, x, y, z);
+	return __wasm_syscall_cp(nr, u, v, w, x, y, z);
 }
