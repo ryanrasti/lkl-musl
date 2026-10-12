@@ -60,11 +60,14 @@ int __clone(int (*func)(void *), void *stack, int flags, void *arg, ...)
 	return __syscall(SYS_clone, flags, s, ptid, ctid, tls);
 }
 
+hidden void __wasm_enter_thread(uintptr_t tp);
+
 /* from __wasm_clone_start, on the child's stack */
 hidden _Noreturn void __wasm_clone_main(struct clone_start *s)
 {
+	/* (without CLONE_SETTLS, vfork's child: the parent's thread) */
 	if (s->flags & CLONE_SETTLS)
-		__set_thread_area(s->tls);
+		__wasm_enter_thread((uintptr_t)s->tls);
 	int ret = s->func(s->arg);
 	for (;;)
 		__syscall(SYS_exit, ret);
