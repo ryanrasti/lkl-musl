@@ -11,8 +11,51 @@
 #include <sys/mman.h>
 #include "syscall.h"
 
-__attribute__((import_module("lkl"), import_name("syscall")))
-long __lkl_syscall(long n, long a, long b, long c, long d, long e, long f);
+/*
+ * the kernel: a syscall, telling it this thread's stack and thread pointers,
+ * and a "program counter" for signal handlers' ucontext (see __wasm_syscall_cp)
+ */
+__attribute__((import_module("lkl"), import_name("syscall_regs")))
+long __lkl_syscall_regs(long n, long a, long b, long c, long d, long e, long f,
+			uintptr_t sp, uintptr_t tp, uintptr_t pc);
+
+uintptr_t __wasm_get_sp(void);
+void __wasm_set_sp(uintptr_t);
+extern uintptr_t __wasm_tp;
+
+/*
+ * Threads (CLONE_VM) share the instance's one __stack_pointer, and our
+ * thread pointer, and run while this one is in the kernel: get ours back
+ * before returning to code that relies on them. (Signal handlers, which run
+ * during the syscall, get them from the kernel.)
+ */
+static long __lkl_syscall_pc(uintptr_t pc, long n, long a, long b, long c,
+			     long d, long e, long f)
+{
+	uintptr_t sp = __wasm_get_sp(), tp = __wasm_tp;
+	long ret = __lkl_syscall_regs(n, a, b, c, d, e, f, sp, tp, pc);
+
+	__wasm_set_sp(sp);
+	__wasm_tp = tp;
+	return ret;
+}
+
+static long __lkl_syscall(long n, long a, long b, long c, long d, long e, long f)
+{
+	return __lkl_syscall_pc(0, n, a, b, c, d, e, f);
+}
+
+/*
+ * a cancellable syscall (always one for the kernel): cancel_handler sees
+ * pc as within __cp_begin..__cp_end, and moves it to __cp_cancel, which
+ * makes the kernel end the syscall with -EINTR (see syscall_cp.c)
+ */
+extern hidden const char __cp_begin[1];
+hidden long __wasm_syscall_cp(long n, long a, long b, long c, long d, long e,
+			      long f)
+{
+	return __lkl_syscall_pc((uintptr_t)__cp_begin, n, a, b, c, d, e, f);
+}
 
 #define WASM_PAGE 65536
 #define MMAP_ALIGN 4096
