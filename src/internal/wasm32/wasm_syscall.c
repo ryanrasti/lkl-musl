@@ -24,10 +24,30 @@ void __wasm_set_sp(uintptr_t);
 extern uintptr_t __wasm_tp;
 
 /*
- * Threads (CLONE_VM) share the instance's one __stack_pointer, and our
- * thread pointer, and run while this one is in the kernel: get ours back
- * before returning to code that relies on them. (Signal handlers, which run
- * during the syscall, get them from the kernel.)
+ * thread-local storage (-pthread builds): each module's __tls_base, which
+ * the loader points at a thread's blocks (making them the first time)
+ */
+__attribute__((import_module("lkl"), import_name("tls_switch")))
+void __lkl_tls_switch(uintptr_t tp);
+
+/* the thread whose thread-local storage is current */
+static uintptr_t tls_owner;
+
+/* code is about to run on the thread with thread pointer tp */
+hidden void __wasm_enter_thread(uintptr_t tp)
+{
+	__wasm_tp = tp;
+	if (tp != tls_owner) {
+		tls_owner = tp;
+		__lkl_tls_switch(tp);
+	}
+}
+
+/*
+ * Threads (CLONE_VM) share the instance's one __stack_pointer, our thread
+ * pointer and the modules' __tls_base, and run while this one is in the
+ * kernel: get ours back before returning to code that relies on them.
+ * (Signal handlers, which run during the syscall, get them from the kernel.)
  */
 static long __lkl_syscall_pc(uintptr_t pc, long n, long a, long b, long c,
 			     long d, long e, long f)
@@ -36,7 +56,7 @@ static long __lkl_syscall_pc(uintptr_t pc, long n, long a, long b, long c,
 	long ret = __lkl_syscall_regs(n, a, b, c, d, e, f, sp, tp, pc);
 
 	__wasm_set_sp(sp);
-	__wasm_tp = tp;
+	__wasm_enter_thread(tp);
 	return ret;
 }
 
