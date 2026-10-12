@@ -53,12 +53,17 @@ static long __lkl_syscall(long n, long a, long b, long c, long d, long e, long f
  * makes the kernel end the syscall with -EINTR (see syscall_cp.c)
  */
 extern hidden const char __cp_begin[1];
+static void shared_flush(void);
+
 hidden long __wasm_syscall_cp(long n, long a, long b, long c, long d, long e,
 			      long f)
 {
 	/* (ours, not the kernel's, though a cancellation point) */
 	if (n == SYS_msync)
 		return __wasm_syscall(n, a, b, c, d, e, f);
+	/* the file's data includes what shared mappings changed */
+	if (n == SYS_fsync || n == SYS_fdatasync)
+		shared_flush();
 	return __lkl_syscall_pc((uintptr_t)__cp_begin, n, a, b, c, d, e, f);
 }
 
@@ -91,28 +96,35 @@ static long mm_alloc(size_t len)
 /*
  * Writable shared file mappings: the kernel can't map the file's pages into
  * our memory, so these are copies too, written back to the file (up to its
- * size) by msync and munmap. Other processes, and the file's readers, see
- * the writes only then; and two mappings of the same file don't see each
- * other's.
+ * size) by msync, munmap, fsync, exec and exit. Other processes, and the
+ * file's readers, see the writes only then; and two mappings of the same
+ * file don't see each other's. Only the bytes that changed since the copy
+ * was read (or last written back) are written, as only those would have
+ * reached the file natively: what others wrote meanwhile stays.
  */
 struct shared_map {
 	uintptr_t addr;
 	size_t len;		/* 0: a free slot; 1: being set up */
 	off_t off;
 	int fd;			/* ours (a dup), for writing back */
+	unsigned char *snap;	/* the file's bytes as last read or written */
 };
 static struct shared_map shared_maps[64];
 
 static void shared_drop(struct shared_map *m)
 {
-	__lkl_syscall(SYS_close, m->fd, 0, 0, 0, 0, 0);
+	int fd = m->fd;
+
+	/* free before the syscall, where other threads run */
 	m->len = 0;
+	__lkl_syscall(SYS_close, fd, 0, 0, 0, 0, 0);
 }
 
-/* write [addr, addr+len) of mapping m back to its file */
+/* write the changed bytes of [addr, addr+len) of mapping m back to its file */
 static long shared_write_back(struct shared_map *m, uintptr_t addr, size_t len)
 {
 	uintptr_t end = addr + len;
+	unsigned char *p, *q, *snap;
 	struct stat st;
 	off_t off;
 	long n;
@@ -127,32 +139,61 @@ static long shared_write_back(struct shared_map *m, uintptr_t addr, size_t len)
 		return -errno;
 	if (off >= st.st_size || addr >= end)
 		return 0;
-	len = end - addr;
-	if (len > st.st_size - off)
-		len = st.st_size - off;
-	n = __lkl_syscall(SYS_pwrite64, m->fd, addr, len,
-			  __SYSCALL_LL_E((long long)off), 0);
-	return n < 0 ? n : 0;
+	if (end - addr > st.st_size - off)
+		end = addr + (st.st_size - off);
+	snap = m->snap + (addr - m->addr);
+	for (p = (void *)addr; p < (unsigned char *)end; p = q) {
+		/* a run of changed bytes: from the first differing to the next equal */
+		while (p < (unsigned char *)end && *p == *snap)
+			p++, snap++;
+		for (q = p; q < (unsigned char *)end && *q != snap[q - p]; q++)
+			;
+		if (q == p)
+			break;
+		n = __lkl_syscall(SYS_pwrite64, m->fd, (long)p, q - p,
+				  __SYSCALL_LL_E((long long)(m->off + ((uintptr_t)p - m->addr))), 0);
+		if (n < 0)
+			return n;
+		memcpy(snap, p, q - p);
+		snap += q - p;
+	}
+	return 0;
 }
 
 /* msync and munmap: write back the shared mappings in [addr, addr+len) */
 static long shared_sync(uintptr_t addr, size_t len, int unmap)
 {
+	uintptr_t end = addr + len;
 	long ret = 0, r;
 
 	for (int i = 0; i < sizeof shared_maps / sizeof *shared_maps; i++) {
 		struct shared_map *m = &shared_maps[i];
 
-		if (m->len <= 1 || m->addr + m->len <= addr || addr + len <= m->addr)
+		if (m->len <= 1 || m->addr + m->len <= addr || end <= m->addr)
 			continue;
 		r = shared_write_back(m, addr, len);
 		if (r && !ret)
 			ret = r;
-		/* (a partial munmap leaves it all mapped) */
-		if (unmap && addr <= m->addr && m->addr + m->len <= addr + len)
+		if (!unmap)
+			continue;
+		if (addr <= m->addr && m->addr + m->len <= end) {
 			shared_drop(m);
+		} else if (addr <= m->addr) {
+			/* its start unmapped: what's left is the rest */
+			size_t cut = end - m->addr;
+			m->addr += cut, m->off += cut, m->snap += cut, m->len -= cut;
+		} else if (m->addr + m->len <= end) {
+			m->len = addr - m->addr;	/* its end unmapped */
+		}
+		/* (a hole in the middle leaves it all mapped) */
 	}
 	return ret;
+}
+
+/* everything: before exec and exit, and on fsync and sync */
+static void shared_flush(void)
+{
+	shared_sync(0, UINTPTR_MAX, 0);
 }
 
 static long wasm_mmap(long addr, long len, long prot, long flags, long fd,
@@ -193,6 +234,15 @@ static long wasm_mmap(long addr, long len, long prot, long flags, long fd,
 	if (m && n < 0)
 		shared_drop(m);
 	else if (m) {
+		/* (from the bump allocator, as the mapping: never freed yet) */
+		long snap = mm_alloc(len);
+
+		if (snap < 0) {
+			shared_drop(m);
+			return snap;
+		}
+		memcpy((void *)snap, (void *)p, len);
+		m->snap = (void *)snap;
 		m->addr = p;
 		m->len = len;
 	}
@@ -230,6 +280,14 @@ long __wasm_syscall(long n, long a, long b, long c, long d, long e, long f)
 	case SYS_mprotect:
 	case SYS_madvise:
 		return 0;
+	/* as natively, a process's mapped changes outlive it */
+	case SYS_exit_group:
+	case SYS_execve:
+	case SYS_execveat:
+	case SYS_sync:
+	case SYS_syncfs:
+		shared_flush();
+		return __lkl_syscall(n, a, b, c, d, e, f);
 	default:
 		return __lkl_syscall(n, a, b, c, d, e, f);
 	}
