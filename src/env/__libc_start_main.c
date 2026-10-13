@@ -99,10 +99,23 @@ weak_alias(libc_start_init, __libc_start_init);
 typedef int lsm2_fn(int (*)(int,char **,char **), int, char **);
 static lsm2_fn libc_start_main_stage2;
 
+#ifdef __wasm__
+/*
+ * wasm32: the top of the main thread's stack (pthread_getattr_np), about
+ * where its stack pointer starts: here. The kernel puts argv and auxv at
+ * the end of the memory, not on the stack.
+ */
+uintptr_t __wasm_get_sp(void);
+hidden uintptr_t __wasm_main_stack_top;
+#endif
+
 int __libc_start_main(int (*main)(int,char **,char **), int argc, char **argv,
 	void (*init_dummy)(), void(*fini_dummy)(), void(*ldso_dummy)())
 {
 	char **envp = argv+argc+1;
+#ifdef __wasm__
+	__wasm_main_stack_top = (__wasm_get_sp() + 15) & -16;
+#endif
 
 	/* External linkage, and explicit noinline attribute if available,
 	 * are used to prevent the stack frame used during init from
